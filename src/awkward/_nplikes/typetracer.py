@@ -1103,6 +1103,12 @@ class TypeTracer(NumpyLike[TypeTracerArray], metaclass=NominalMeta):
             if step is None:
                 step = 1
 
+            # A negative step runs from the last element down to `-1` (exclusive)
+            if not is_unknown_scalar(step) and step < 0:
+                lower, upper = -1, length_scalar - 1
+            else:
+                lower, upper = 0, length_scalar
+
             if start is None:
                 # `step` is unknown → `start` is unknown
                 if is_unknown_scalar(step):
@@ -1116,7 +1122,7 @@ class TypeTracer(NumpyLike[TypeTracerArray], metaclass=NominalMeta):
                 if start < 0:
                     start = start + length_scalar
                 # Clamp values into length bounds (`length` is known here)
-                start = min(max(start, 0), length_scalar)
+                start = min(max(start, lower), upper)
 
             if stop is None:
                 # `step` is unknown → `stop` is unknown
@@ -1131,7 +1137,7 @@ class TypeTracer(NumpyLike[TypeTracerArray], metaclass=NominalMeta):
                 if stop < 0:
                     stop = stop + length_scalar
                 # Clamp values into length bounds (`length` is known here)
-                stop = min(max(stop, 0), length_scalar)
+                stop = min(max(stop, lower), upper)
 
             # Compute the length of the slice for downstream use
             slice_length, remainder = divmod((stop - start), step)
@@ -1222,15 +1228,32 @@ class TypeTracer(NumpyLike[TypeTracerArray], metaclass=NominalMeta):
         # Populate placeholders
         new_shape = [*shape]
         for i, item in enumerate(shape):
-            if item == -1:
+            if item is not unknown_length and item == -1:
                 if new_size is not unknown_length and new_size == 0:
                     # A zero-size array can only be reshaped with `-1` if the
                     # remaining size is also zero, in which case the placeholder
                     # is ambiguous; mirror NumPy by leaving it unknown.
                     new_shape[i] = unknown_length
                 else:
+                    if (
+                        size is not unknown_length
+                        and new_size is not unknown_length
+                        and size % new_size != 0
+                    ):
+                        raise ValueError(
+                            f"cannot reshape array of size {size} into shape {shape}"
+                        )
                     new_shape[i] = size // new_size
                 break
+        else:
+            if (
+                size is not unknown_length
+                and new_size is not unknown_length
+                and size != new_size
+            ):
+                raise ValueError(
+                    f"cannot reshape array of size {size} into shape {shape}"
+                )
 
         return TypeTracerArray._new(x.dtype, tuple(new_shape), x.form_key, x.report)
 
@@ -1368,6 +1391,11 @@ class TypeTracer(NumpyLike[TypeTracerArray], metaclass=NominalMeta):
             axis = result_ndim + axis
         if not 0 <= axis < result_ndim:
             raise ValueError(axis)
+
+        # Unlike broadcasting, stacking does not stretch dimensions of length one
+        for dimension in zip(*(x.shape for x in arrays), strict=True):
+            if len({item for item in dimension if item is not unknown_length}) > 1:
+                raise ValueError("all input arrays must have the same shape")
 
         inner_shape = self.broadcast_shapes(*(x.shape for x in arrays))
         result_shape = (*inner_shape[:axis], len(arrays), *inner_shape[axis:])
