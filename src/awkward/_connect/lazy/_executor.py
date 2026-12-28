@@ -12,6 +12,9 @@ rather than a materialized boolean array, so they are not used here.
 from collections import OrderedDict
 
 import awkward as ak
+from awkward._attrs import attrs_of, attrs_of_obj
+from awkward._behavior import behavior_of
+from awkward._namedaxis import NAMED_AXIS_KEY
 
 from ._fusion import FusedNode, _children, fuse
 from ._ir import (
@@ -79,6 +82,26 @@ def _uniform_backend(values):
         if name is not None:
             names.add(name)
     return names.pop() if len(names) == 1 else None
+
+
+def _has_named_axis(values) -> bool:
+    return any(NAMED_AXIS_KEY in (attrs_of_obj(value) or ()) for value in values)
+
+
+def _with_metadata_of(result, values):
+    """Give a fused result the attrs and behavior that eager evaluation gives.
+
+    Args:
+        result: Output of a fused kernel, which only sees the raw buffers.
+        values (list): Realized leaf values, in expression order.
+
+    Returns ``result`` with the merged attrs and behavior of ``values``.
+    """
+    if not isinstance(result, ak.Array):
+        return result
+    return ak.Array(
+        result.layout, behavior=behavior_of(*values), attrs=attrs_of(*values)
+    )
 
 
 class IRExecutor:
@@ -285,17 +308,24 @@ class IRExecutor:
         """
         values = [results[leaf.node_id] for leaf in node.leaves]
 
-        # CUDA: one kernel for the map (and the sum reduction, when fusible).
-        fused = self._maybe_fused_kernel(node, values)
-        if fused is not _NO_FUSED_KERNEL:
-            self.fused_hits["cuda"] += 1
-            return fused
+        # Named axes are unified pairwise by every operation, and a mismatch is
+        # an error, so leave them to the eager path.
+        if not _has_named_axis(values):
+            # CUDA: one kernel for the map (and the sum reduction, when fusible).
+            fused = self._maybe_fused_kernel(node, values)
+            if fused is not _NO_FUSED_KERNEL:
+                self.fused_hits["cuda"] += 1
+                return _with_metadata_of(fused, values)
 
-        # CPU: fuse the element-wise map into one flat pass; the reduction is
-        # delegated to the eager reducer below for identical result semantics.
-        mapped = self._maybe_cpu_fused(node, values)
+            # CPU: fuse the element-wise map into one flat pass; the reduction is
+            # delegated to the eager reducer for identical result semantics.
+            mapped = self._maybe_cpu_fused(node, values)
+        else:
+            mapped = _NO_FUSED_KERNEL
+
         if mapped is not _NO_FUSED_KERNEL:
             self.fused_hits["cpu"] += 1
+            mapped = _with_metadata_of(mapped, values)
             if node.reduce_op is not None:
                 return _REDUCE_OPS[node.reduce_op](mapped)
             return mapped
